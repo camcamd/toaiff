@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+#
+# toaiff - convert lossless audio files (FLAC, WAV, ALAC/M4A, APE, WV) to AIFF
+# using xld (https://tmkk.undo.jp/xld/index_e.html).
+set -uo pipefail
+
+PROG="$(basename "$0")"
+
+usage() {
+  cat <<EOF
+Usage: $PROG [options] <file|folder> [file|folder ...]
+
+Convert FLAC/WAV/ALAC(.m4a)/APE/WV files to AIFF using xld.
+
+Options:
+  -o, --output DIR     Write output preserving folder structure under DIR
+                        (default: alongside each source file)
+  -d, --delete         Delete the source file after a successful conversion
+      --keep           Keep the source file (default)
+  -r, --recursive      Recurse into subfolders when given a directory (default)
+      --no-recursive   Only look at top-level files when given a directory
+  -n, --dry-run        List what would be converted without doing it
+  -h, --help           Show this help
+
+Examples:
+  $PROG song.flac
+  $PROG "~/Music/USB/House Tech House"
+  $PROG -o ~/Music/AIFF-Library ~/Music/USB
+  $PROG --delete --no-recursive ~/Downloads
+EOF
+}
+
+OUTPUT_DIR=""
+DELETE=0
+RECURSIVE=1
+DRY_RUN=0
+ARGS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o|--output)
+      OUTPUT_DIR="$2"; shift 2 ;;
+    -d|--delete)
+      DELETE=1; shift ;;
+    --keep)
+      DELETE=0; shift ;;
+    -r|--recursive)
+      RECURSIVE=1; shift ;;
+    --no-recursive)
+      RECURSIVE=0; shift ;;
+    -n|--dry-run)
+      DRY_RUN=1; shift ;;
+    -h|--help)
+      usage; exit 0 ;;
+    --)
+      shift; ARGS+=("$@"); break ;;
+    -*)
+      echo "$PROG: unknown option: $1" >&2; usage >&2; exit 1 ;;
+    *)
+      ARGS+=("$1"); shift ;;
+  esac
+done
+
+if [[ ${#ARGS[@]} -eq 0 ]]; then
+  usage >&2
+  exit 1
+fi
+
+if ! command -v xld >/dev/null 2>&1; then
+  echo "$PROG: xld not found. Install it from https://tmkk.undo.jp/xld/index_e.html" >&2
+  exit 1
+fi
+
+CONVERTED=0
+SKIPPED=0
+FAILED=0
+
+is_alac() {
+  # $1: path to an .m4a file. Returns success only if it's ALAC (lossless),
+  # so we don't "convert" lossy AAC .m4a files into AIFF.
+  afinfo "$1" 2>/dev/null | grep -qi 'alac'
+}
+
+handle_file() {
+  local f="$1" root="$2"
+  local ext="${f##*.}"
+  ext="$(echo "$ext" | tr '[:upper:]' '[:lower:]')"
+
+  case "$ext" in
+    flac|wav|ape|wv) ;;
+    m4a)
+      if ! is_alac "$f"; then
+        echo "skip (not ALAC): $f"
+        return
+      fi
+      ;;
+    *)
+      return ;;
+  esac
+
+  local rel reldir name destdir dest
+  rel="${f#"$root"/}"
+  reldir="$(dirname "$rel")"
+  name="$(basename "$f")"
+  name="${name%.*}"
+
+  if [[ -n "$OUTPUT_DIR" ]]; then
+    if [[ "$reldir" == "." ]]; then
+      destdir="$OUTPUT_DIR"
+    else
+      destdir="$OUTPUT_DIR/$reldir"
+    fi
+  else
+    destdir="$(dirname "$f")"
+  fi
+  dest="$destdir/$name.aiff"
+
+  if [[ -e "$dest" ]]; then
+    echo "skip (exists): $dest"
+    SKIPPED=$((SKIPPED + 1))
+    return
+  fi
+
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "would convert: $f -> $dest"
+    return
+  fi
+
+  mkdir -p "$destdir"
+  echo "converting: $f"
+
+  local log
+  log="$(mktemp)"
+  if xld -f aif -o "$dest" "$f" >"$log" 2>&1; then
+    if [[ -s "$dest" ]]; then
+      echo "done: $dest"
+      CONVERTED=$((CONVERTED + 1))
+      if [[ $DELETE -eq 1 ]]; then
+        rm -- "$f"
+      fi
+    else
+      echo "error: xld reported success but no output was written: $f" >&2
+      cat "$log" >&2
+      FAILED=$((FAILED + 1))
+    fi
+  else
+    echo "error: conversion failed: $f" >&2
+    cat "$log" >&2
+    FAILED=$((FAILED + 1))
+  fi
+  rm -f "$log"
+}
+
+process_path() {
+  local arg="$1"
+
+  if [[ -d "$arg" ]]; then
+    local root="${arg%/}"
+    local find_args=("$root")
+    if [[ $RECURSIVE -eq 0 ]]; then
+      find_args+=(-maxdepth 1)
+    fi
+    find_args+=(-type f \( \
+      -iname '*.flac' -o -iname '*.wav' -o -iname '*.m4a' -o -iname '*.ape' -o -iname '*.wv' \
+      \) ! -path '*/_originals/*')
+
+    while IFS= read -r -d '' f; do
+      handle_file "$f" "$root"
+    done < <(find "${find_args[@]}" -print0)
+  elif [[ -f "$arg" ]]; then
+    handle_file "$arg" "$(dirname "$arg")"
+  else
+    echo "$PROG: not found: $arg" >&2
+    FAILED=$((FAILED + 1))
+  fi
+}
+
+for arg in "${ARGS[@]}"; do
+  process_path "$arg"
+done
+
+if [[ $DRY_RUN -eq 0 ]]; then
+  echo "---"
+  echo "$CONVERTED converted, $SKIPPED skipped, $FAILED failed"
+fi
+
+[[ $FAILED -eq 0 ]]
